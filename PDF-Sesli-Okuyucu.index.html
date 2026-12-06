@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PDF Sesli Okuyucu</title>
+<style>
+:root{--bg:#f6f5f1;--card:#fff;--ink:#1f2328;--mute:#6b7280;--line:#e2e0d8;--acc:#2b6cb0;--acc2:#1f568f;--hl:#fff176;--hlink:#1f2328}
+@media(prefers-color-scheme:dark){:root{--bg:#16171a;--card:#202226;--ink:#e8e8e6;--mute:#9aa0a6;--line:#33363b;--acc:#5aa0e6;--acc2:#4a8fd6;--hl:#f5d90a;--hlink:#111}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:860px;margin:0 auto;padding:16px 16px 80px}
+h1{font-size:24px;margin:6px 0 2px}
+.sub{color:var(--mute);margin:0 0 14px;font-size:14px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px}
+.ctrl{position:sticky;top:0;z-index:5;box-shadow:0 4px 12px rgba(0,0,0,.08)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+label{display:block;font-size:13px;color:var(--mute);margin-bottom:4px}
+select,input[type=file]{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit}
+input[type=range]{width:100%}
+.chk{display:flex;align-items:center;gap:8px;font-size:15px;color:var(--ink);margin:0;cursor:pointer}
+.chk input{width:18px;height:18px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
+button{padding:10px 16px;border:0;border-radius:8px;background:var(--acc);color:#fff;font:inherit;font-weight:600;cursor:pointer}
+button:hover:not(:disabled){background:var(--acc2)}
+button.sec{background:transparent;color:var(--ink);border:1px solid var(--line)}
+button:disabled{opacity:.4;cursor:not-allowed}
+#status{font-size:13px;color:var(--mute);margin-top:10px;min-height:1.3em}
+.hint{font-size:13px;color:var(--mute);margin-top:6px}
+#text{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 18px}
+.para{margin:0;padding:10px 12px;border-radius:8px;cursor:pointer;font-size:18px;line-height:1.7;transition:background .15s}
+.para:hover{background:rgba(127,127,127,.12)}
+.para.active{background:var(--hl);color:var(--hlink)}
+.empty{color:var(--mute);padding:30px 0;text-align:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🔊 PDF Sesli Okuyucu</h1>
+  <p class="sub">PDF seç, metni sesli dinle. Tamamen tarayıcında çalışır, dosya hiçbir yere gönderilmez.</p>
+
+  <div class="panel ctrl">
+    <div class="grid">
+      <div>
+        <label for="file">PDF dosyası</label>
+        <input type="file" id="file" accept=".pdf,application/pdf">
+      </div>
+      <div>
+        <label for="voice">Ses</label>
+        <select id="voice"></select>
+      </div>
+      <div>
+        <label for="rate">Okuma hızı: <b id="rateVal">1.0</b>×</label>
+        <input type="range" id="rate" min="0.5" max="2" step="0.1" value="1">
+      </div>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label class="chk"><input type="checkbox" id="skip" checked> Dipnotları atla <span style="color:var(--mute);font-size:13px">(sayfa no, [12] gibi kaynak numaraları, alttaki dipnotlar)</span></label>
+    </div>
+    <div class="row">
+      <button id="bStart" disabled>▶ Başlat</button>
+      <button id="bPause" class="sec" disabled>⏸ Duraklat</button>
+      <button id="bResume" class="sec" disabled>⏯ Devam Et</button>
+      <button id="bNext" class="sec" disabled>⏭ Sonraki Paragraf</button>
+    </div>
+    <div id="status">Bir PDF seçerek başla.</div>
+    <div class="hint" id="voiceHint"></div>
+  </div>
+
+  <div id="text"><div class="empty">Metin burada görünecek. Okumayı başlatmak için bir paragrafa tıklayabilirsin.</div></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+if (window.pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+let pages = [];          // her sayfa: { h: sayfa yüksekliği, lines: [{y,h,t}] }
+let paras = [];          // { text, chunks: [...] }
+let cur = -1;            // okunan paragraf
+let startFrom = 0;       // Başlat'ın başlayacağı paragraf
+let token = 0;           // eski konuşma olaylarını geçersiz kılmak için
+let state = 'idle';      // idle | playing | paused
+let pos = { i: 0, s: 0 };// o an okunan paragraf ve cümle parçası
+let needRestart = false; // duraklatılmışken ses/hız değiştiyse
+let voices = [];
+
+// ---------- Sesler ----------
+const isFav = v => /Emel|Ahmet/i.test(v.name);
+function loadVoices() {
+  voices = speechSynthesis.getVoices();
+  const sel = $('voice'), prev = sel.value || localStorage.getItem('pr_voice') || '';
+  sel.innerHTML = '';
+  if (!voices.length) { sel.innerHTML = '<option>Ses bulunamadı</option>'; return; }
+  const tr = voices.filter(v => /^tr/i.test(v.lang)).sort((a, b) => (isFav(b) - isFav(a)) || a.name.localeCompare(b.name));
+  const other = voices.filter(v => !/^tr/i.test(v.lang)).sort((a, b) => a.lang.localeCompare(b.lang) || a.name.localeCompare(b.name));
+  const group = (label, list) => {
+    if (!list.length) return;
+    const g = document.createElement('optgroup'); g.label = label;
+    list.forEach(v => { const o = document.createElement('option'); o.value = v.voiceURI; o.textContent = (isFav(v) ? '★ ' : '') + v.name + ' (' + v.lang + ')'; g.appendChild(o); });
+    sel.appendChild(g);
+  };
+  group('Türkçe sesler', tr); group('Diğer diller', other);
+  const wanted = [...sel.options].find(o => o.value === prev)
+    || [...sel.options].find(o => /Emel/i.test(o.textContent) && /Natural/i.test(o.textContent))
+    || [...sel.options].find(o => /Ahmet/i.test(o.textContent) && /Natural/i.test(o.textContent))
+    || [...sel.options].find(o => /Emel|Ahmet/i.test(o.textContent))
+    || sel.options[0];
+  if (wanted) sel.value = wanted.value;
+  $('voiceHint').textContent = voices.some(isFav) ? '' :
+    'Emel ve Ahmet (Natural) sesleri yalnızca Microsoft Edge\'de listelenir. Bu tarayıcıda görünmüyorsa Edge ile aç.';
+}
+speechSynthesis.onvoiceschanged = loadVoices; loadVoices();
+const currentVoice = () => voices.find(v => v.voiceURI === $('voice').value) || null;
+
+// ---------- PDF'ten metin çıkarma ----------
+function itemsToLines(items) {
+  const lines = []; let c = null, force = false;
+  for (const it of items) {
+    if (!('str' in it)) continue;
+    const y = it.transform[5], h = it.height || 10;
+    if (!c || force || Math.abs(y - c.y) > h * 0.5) {
+      if (c && c.t.trim()) lines.push(c);
+      c = { y, h, t: '' };
+    }
+    force = false; c.t += it.str; if (it.hasEOL) force = true;
+  }
+  if (c && c.t.trim()) lines.push(c);
+  lines.forEach(l => l.t = l.t.replace(/\s+/g, ' ').trim());
+  return lines.filter(l => l.t);
+}
+
+const PAGE_NO = /^(?:[-–—]\s*)?(?:(?:page|sayfa|s\.|p\.)\s*)?\d{1,4}(?:\s*(?:\/|of|\/)\s*\d{1,4})?(?:\s*[-–—])?$/i;
+const FN_MARK = /^(?:[*†‡§¹²³⁴⁵⁶⁷⁸⁹]|\d{1,3}\s*[.)]|\d{1,3}\s)/;
+const REF_NUM = /\s*\[\s*\d+(?:\s*[,;–-]\s*\d+)*\s*\]/g;
+
+function median(a) { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : 10; }
+
+function buildParas(skip) {
+  const all = [];
+  pages.forEach((pg, pi) => {
+    let lines = pg.lines;
+    if (skip) {
+      const mh = median(lines.map(l => l.h)), zone = pg.h * 0.22, zone2 = pg.h * 0.15;
+      lines = lines.filter(l => {
+        if (PAGE_NO.test(l.t)) return false;
+        if (l.y < zone && l.h < mh * 0.93) return false;                         // alttaki küçük puntolu satırlar
+        if (l.y < zone2 && FN_MARK.test(l.t) && l.t.length < 220 && l.h < mh * 0.99) return false; // numaralı dipnot
+        return true;
+      });
+    }
+    let buf = '', prev = null; const out = [];
+    for (const ln of lines) {
+      const t = ln.t;
+      if (prev) {
+        const gap = prev.y - ln.y;
+        const newPara = gap > prev.h * 1.65 || (gap > prev.h * 1.35 && /[.!?:”"»)]$/.test(buf) && /^[A-ZÀ-ÖØ-Þİ"“«]/.test(t));
+        if (newPara) { out.push(buf); buf = t; }
+        else if (/\w-$/.test(buf) && /^[a-zà-ÿçğıöşü]/.test(t)) buf = buf.slice(0, -1) + t;
+        else buf += ' ' + t;
+      } else buf = t;
+      prev = ln;
+    }
+    if (buf) out.push(buf);
+    out.forEach(t => all.push({ page: pi, text: t }));
+  });
+  // sayfa sonunda yarım kalan cümleyi sonraki sayfayla birleştir
+  for (let i = all.length - 2; i >= 0; i--) {
+    const a = all[i], b = all[i + 1];
+    if (a.page !== b.page && !/[.!?:”"»)]$/.test(a.text) && /^[a-zà-ÿçğıöşü]/.test(b.text)) { a.text += ' ' + b.text; all.splice(i + 1, 1); }
+  }
+  return all
+    .map(p => ({ text: (skip ? p.text.replace(REF_NUM, '') : p.text).replace(/\s+/g, ' ').trim() }))
+    .filter(p => /[\p{L}\p{N}]/u.test(p.text))
+    .map(p => ({ text: p.text, chunks: chunkText(p.text) }));
+}
+
+// Uzun paragrafları cümle gruplarına böl (bazı sesler uzun metinde takılır)
+function chunkText(t, limit = 220) {
+  const pieces = [];
+  t.split(/(?<=[.!?…])\s+/).forEach(s => {
+    if (s.length <= limit) { pieces.push(s); return; }
+    s.split(/(?<=[,;:])\s+/).forEach(c => {
+      while (c.length > limit) {
+        let k = c.lastIndexOf(' ', limit); if (k < 40) k = limit;
+        pieces.push(c.slice(0, k)); c = c.slice(k).trim();
+      }
+      if (c) pieces.push(c);
+    });
+  });
+  const out = []; let buf = '';
+  for (const p of pieces) {
+    if (buf && (buf + ' ' + p).length > limit) { out.push(buf); buf = p; } else buf = buf ? buf + ' ' + p : p;
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
+// ---------- Dosya yükleme ----------
+$('file').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  stopAll();
+  if (!window.pdfjsLib) { $('status').textContent = 'PDF kütüphanesi yüklenemedi. İnternet bağlantını kontrol et.'; return; }
+  try {
+    const doc = await pdfjsLib.getDocument({ data: await f.arrayBuffer() }).promise;
+    pages = [];
+    for (let p = 1; p <= doc.numPages; p++) {
+      $('status').textContent = 'Okunuyor: sayfa ' + p + '/' + doc.numPages + '…';
+      const page = await doc.getPage(p);
+      const tc = await page.getTextContent();
+      pages.push({ h: page.getViewport({ scale: 1 }).height, lines: itemsToLines(tc.items) });
+    }
+    refresh();
+  } catch (err) { $('status').textContent = 'PDF açılamadı: ' + err.message; }
+};
+$('skip').onchange = () => { if (pages.length) { stopAll(); refresh(); } };
+
+function refresh() {
+  paras = buildParas($('skip').checked);
+  cur = -1; startFrom = 0;
+  const box = $('text'); box.innerHTML = '';
+  if (!paras.length) {
+    box.innerHTML = '<div class="empty">Metin bulunamadı. Bu PDF taranmış (resim) olabilir; metin tanıma (OCR) yok.</div>';
+    $('status').textContent = ''; updateUI(); return;
+  }
+  const frag = document.createDocumentFragment();
+  paras.forEach((p, i) => {
+    const el = document.createElement('p'); el.className = 'para'; el.id = 'p' + i; el.dataset.i = i; el.textContent = p.text; frag.appendChild(el);
+  });
+  box.appendChild(frag);
+  $('status').textContent = paras.length + ' paragraf hazır. Başlat\'a bas veya bir paragrafa tıkla.';
+  updateUI();
+}
+
+$('text').onclick = e => {
+  const el = e.target.closest('.para'); if (!el) return;
+  playFrom(+el.dataset.i);
+};
+
+// ---------- Okuma ----------
+function setActive(i) {
+  if (cur >= 0) { const o = $('p' + cur); if (o) o.classList.remove('active'); }
+  cur = i;
+  const el = $('p' + i);
+  if (el) { el.classList.add('active'); el.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+  $('status').textContent = 'Paragraf ' + (i + 1) + ' / ' + paras.length + (state === 'paused' ? ' (duraklatıldı)' : '');
+}
+
+function playFrom(i) {
+  if (!paras.length || i < 0) return;
+  speechSynthesis.cancel(); token++; const t = token;
+  state = 'playing'; needRestart = false; updateUI();
+  setTimeout(() => speakPara(i, t, 0), 80);
+}
+
+function speakPara(i, t, s) {
+  if (t !== token) return;
+  if (i >= paras.length) { finish(); return; }
+  if (s === 0 || cur !== i) setActive(i);
+  const chunks = paras[i].chunks;
+  if (s >= chunks.length) { speakPara(i + 1, t, 0); return; }
+  pos = { i, s };
+  const u = new SpeechSynthesisUtterance(chunks[s]);
+  const v = currentVoice(); if (v) { u.voice = v; u.lang = v.lang; }
+  u.rate = +$('rate').value;
+  u.onend = () => { if (t === token) speakPara(i, t, s + 1); };
+  u.onerror = ev => { if (t !== token) return; if (ev.error === 'interrupted' || ev.error === 'canceled') return; speakPara(i, t, s + 1); };
+  speechSynthesis.speak(u);
+}
+
+function finish() {
+  token++; state = 'idle';
+  if (cur >= 0) { const o = $('p' + cur); if (o) o.classList.remove('active'); }
+  cur = -1; startFrom = 0;
+  $('status').textContent = 'Okuma bitti.'; updateUI();
+}
+function stopAll() {
+  token++; speechSynthesis.cancel(); state = 'idle'; needRestart = false;
+  cur = -1; updateUI();
+}
+
+function restartCurrent() { // ses/hız değişince bulunulan cümleden devam
+  speechSynthesis.cancel(); token++; const t = token;
+  setTimeout(() => speakPara(pos.i, t, pos.s), 80);
+}
+
+$('bStart').onclick = () => playFrom(cur >= 0 ? cur : startFrom);
+$('bPause').onclick = () => {
+  if (state !== 'playing') return;
+  speechSynthesis.pause(); state = 'paused'; updateUI();
+  $('status').textContent = 'Paragraf ' + (cur + 1) + ' / ' + paras.length + ' (duraklatıldı)';
+};
+$('bResume').onclick = () => {
+  if (state !== 'paused') return;
+  state = 'playing'; updateUI();
+  if (needRestart) { needRestart = false; restartCurrent(); } else speechSynthesis.resume();
+  $('status').textContent = 'Paragraf ' + (cur + 1) + ' / ' + paras.length;
+};
+$('bNext').onclick = () => {
+  if (!paras.length) return;
+  const n = (cur >= 0 ? cur : startFrom - 1) + 1;
+  if (n >= paras.length) return;
+  playFrom(n);
+};
+
+$('rate').oninput = () => {
+  $('rateVal').textContent = (+$('rate').value).toFixed(1);
+  if (state === 'playing') restartCurrent();
+  else if (state === 'paused') { speechSynthesis.cancel(); needRestart = true; }
+};
+$('voice').onchange = () => {
+  try { localStorage.setItem('pr_voice', $('voice').value); } catch (e) {}
+  if (state === 'playing') restartCurrent();
+  else if (state === 'paused') { speechSynthesis.cancel(); needRestart = true; }
+};
+
+function updateUI() {
+  const has = paras.length > 0;
+  $('bStart').disabled = !has || state === 'playing';
+  $('bPause').disabled = state !== 'playing';
+  $('bResume').disabled = state !== 'paused';
+  $('bNext').disabled = !has;
+}
+window.addEventListener('beforeunload', () => speechSynthesis.cancel());
+updateUI();
+</script>
+</body>
+</html>
